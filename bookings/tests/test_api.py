@@ -1,4 +1,4 @@
-from datetime import time, timedelta
+from datetime import datetime, time, timedelta, timezone as dt_timezone
 from unittest.mock import patch
 from django.core.cache import cache
 from django.urls import reverse
@@ -131,12 +131,13 @@ class BookingBusinessLogicTests(APITestCase):
     def test_prevent_cancellation_under_24_hours(self, mock_telegram):
         mock_telegram.return_value = True
 
-        short_notice_date = timezone.localdate() + timedelta(days=1)
+        # Відносно поточного часу, щоб тест не залежав від години запуску
+        visit = timezone.localtime() + timedelta(hours=23)
         booking = Booking.objects.create(
             service=self.service,
-            date=short_notice_date,
-            start_time=time(9, 0),
-            end_time=time(9, 45),
+            date=visit.date(),
+            start_time=visit.time(),
+            end_time=(visit + timedelta(minutes=45)).time(),
             client_name="Клієнт В останній момент",
             client_phone="+420555666777",
             status=Booking.Status.CONFIRMED,
@@ -178,3 +179,20 @@ class BookingBusinessLogicTests(APITestCase):
         blocked_res = self.client.post(self.create_booking_url, payload, format="json")
 
         self.assertEqual(blocked_res.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    # 6. Минулі слоти визначаються за місцевим часом студії, а не за UTC
+    def test_past_slots_hidden_in_studio_local_time(self):
+        now_utc = datetime(2026, 1, 15, 10, 30, tzinfo=dt_timezone.utc)  # 11:30 у Празі
+        WorkingDay.objects.create(
+            date=now_utc.date(), start_time=time(10, 0), end_time=time(18, 0)
+        )
+
+        with patch("django.utils.timezone.now", return_value=now_utc):
+            response = self.client.get(
+                reverse("bookings:available-slots"),
+                {"date": "2026-01-15", "service_id": self.service.id},
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertNotIn("11:00", response.data["slots"])
+        self.assertIn("12:00", response.data["slots"])
